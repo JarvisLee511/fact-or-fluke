@@ -1,10 +1,11 @@
 """The daily email: only the games worth a paper bet (D3), each with its best price, the lowest price still
 worth it and a short reason; a day without one says so in one line. Everything else (the other games, the
-scorecard, the fun facts) is on the site. Chinese sentences, English names, plain text plus HTML."""
+scorecard, the fun facts) is on the site, and something that went wrong gets a line of its own. Chinese
+sentences, English names, plain text plus HTML."""
 from __future__ import annotations
 
 import html
-from collections.abc import Container
+from collections.abc import Container, Iterable
 from datetime import date, datetime
 
 from .betting import VALUE_EDGE
@@ -69,8 +70,10 @@ def to_html(lines: list[str], bold: Container[int] = ()) -> str:
             f'line-height:1.6;color:#1f2328">{body}</div>')
 
 
-def compose(day: date, preds: list[dict], site_url: str | None = None) -> tuple[str, str, str]:
-    """Subject, text and HTML for the morning: the ledger's picks of the day, or one line saying there are none."""
+def compose(day: date, preds: list[dict], site_url: str | None = None,
+            notes: Iterable[str] = ()) -> tuple[str, str, str]:
+    """Subject, text and HTML for the morning: the ledger's picks of the day, or one line saying there are none.
+    `notes`: what the reader should know went wrong."""
     title = f"Fact or Fluke｜{day.month}/{day.day}（{WEEKDAY[day.weekday()]}）"
     picks = [p for p in preds if p.get("pick")]
     unpriced = [p for p in preds if not any(v and v[0] for v in (p.get("best") or {}).values())]
@@ -90,6 +93,8 @@ def compose(day: date, preds: list[dict], site_url: str | None = None) -> tuple[
                 f"原因：{model_line(p, side)}" + (f"；{why}" if why else "")]
     if unpriced and len(unpriced) < len(preds):
         out += ["", f"另有 {len(unpriced)} 場還沒有賠率，沒辦法判斷。"]
+    for note in notes:
+        out += ["", f"注意：{note}"]
     if site_url:
         out += ["", f"→ 詳細：{site_url}"]
     out += ["", DISCLAIMER]

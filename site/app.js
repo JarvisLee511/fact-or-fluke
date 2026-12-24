@@ -202,6 +202,11 @@ function renderFacts(which) {
         `No ${none} yet this season: it is only a couple of weeks old, samples are small, and the evidence builds game by game.`)}</p>
       <div class="seg"><button type="button" data-season="1">${tr(`看 ${demo} 示範榜`, `See the ${demo} demo table`)}</button></div></div>`;
   }
+  // the season's facts were once counted wrongly and have been counted again (fof.facts.standings.RULES)
+  const fixed = which === "standings" && s.corrected_on ? `<p class="list-note list-note--correction"><b>${tr(
+      `更正（${md(s.corrected_on)}）`, `Correction (${md(s.corrected_on)})`)}</b> ${tr(
+      "「接球就投」的三分比例以前算錯，有些球員被寫成 100%；助攻搭檔漏算了被交易的隊友。整季已經用正確的算法重算，所以換了名次或不見的 fun fact 是更正，不是被新的比賽推翻。",
+      "The catch-and-shoot shares were counted wrongly, some shown as 100%, and assist partners left out teammates who had been traded. The whole season has been counted again the right way, so facts that moved or disappeared were corrected, not overturned by new games.")}</p>` : "";
   $(`#view-${which}`).innerHTML = `
     <header class="view__head">
       <h1 class="view__title">${v.title}</h1>
@@ -227,7 +232,7 @@ function renderFacts(which) {
         </select>
       </div>
       <div class="standings__list">
-        ${note}
+        ${fixed}${note}
         ${shown.length ? `<ol class="facts cols-2">${shown.map(factRow).join("")}</ol>` : empty}
       </div>
     </div>`;
@@ -257,7 +262,9 @@ function renderLastNight() {
   $("#view-lastnight").innerHTML = `
     <header class="view__head">
       <h1 class="view__title">Last night</h1>
-      <p class="view__sub">${longDate(l.day)} · ${games_(games.length)}</p>
+      <p class="view__sub">${longDate(l.day)} · ${games_(games.length)}${l.since ? tr(
+        ` · 中間有幾天沒更新，下面的榜單變動算的是 ${md(l.since)} 起的所有比賽`,
+        ` · some mornings were missed, so the changes below cover every game since ${md(l.since)}`) : ""}</p>
     </header>
     <div class="lastnight">
       <div>
@@ -385,8 +392,9 @@ function renderScorecard() {
       <div>
         <section aria-labelledby="h-ver">
           <h2 class="section-label" id="h-ver">${tr("早上版 vs 賽前版", "Morning vs pre-game")}</h2>
-          <p class="list-note">${tr("開賽前傷兵報告有變動、重算過勝率的比賽，各自跟同一時間的賭盤比。",
-            "Games whose win probability was recomputed after a pre-game injury report, each against the market at the same moment.")}</p>
+          <p class="list-note">${tr("開賽前傷兵報告有變動、重算過勝率的比賽。", "Games whose win probability was recomputed after a pre-game injury report.")}${ver.recomputed ? tr(
+            `三個數字比的是同樣的比賽：重算過 ${ver.recomputed} 場，其中 ${ver.pregame.n} 場早上版、賽前版和收盤賠率都有。`,
+            ` All three rows cover the same games: of ${ver.recomputed} recomputed, the ${ver.pregame.n} with a morning number, a pre-game number and a closing line.`) : ""}</p>
           ${ver.pregame && ver.pregame.n ? `<table class="data-table">
             <thead><tr><th scope="col">${tr("同樣這幾場", "These games")}</th><th scope="col">${tr("猜中", "Right")}</th><th scope="col">Log loss</th></tr></thead>
             <tbody>${versionRow(tr("賽前版（最後一次重算）", "Pre-game (last recompute)"), ver.pregame)}${versionRow(tr("早上版", "Morning"), ver.morning_same_games || {})}${versionRow(tr("收盤賭盤", "Closing market"), ver.closing_market || {})}</tbody>
@@ -466,6 +474,31 @@ function colophon() {
     `Data: ${espn ? "ESPN (stats.nba.com is closed to scripts for now)" : "stats.nba.com"} · official NBA injury reports · The Odds API (5 Massachusetts sportsbooks) · updated ${updated} ET${waiting ? " · last night's tracking data is not out yet, so fun facts use the totals through the night before" : ""}${espn && asOf ? ` · tracking-based fun facts are as of ${asOf}` : ""} · Analysis and entertainment, not betting advice.`);
 }
 
+/* The daily run writes the data every morning. When it is older than STALE_H hours by the visitor's own clock,
+   the run did not happen or did not arrive: said on every tab, because "Today" is then some other day. */
+const STALE_H = 30;
+const age = () => (Date.now() - new Date(DATA.meta.generated_at)) / 36e5;
+
+function stale() {
+  const el = $("#stale"), h = age();
+  el.hidden = !(h > STALE_H);
+  if (el.hidden) return;
+  const when = new Date(DATA.meta.generated_at).toLocaleString("en-US",
+    { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZone: ET });
+  const long = h < 48 ? tr(`${Math.floor(h)} 小時`, `${Math.floor(h)} hours`) : tr(`${Math.floor(h / 24)} 天`, `${Math.floor(h / 24)} days`);
+  el.innerHTML = `<b>${tr(`資料已經 ${long}沒有更新`, `This data is ${long} old`)}</b>${tr(
+    `，最後一次是 ${when} ET。下面的比賽、預測和 fun fact 都停在那時候。`,
+    `: the last update was ${when} ET. The games, predictions and fun facts below stop there.`)}`;
+}
+
+// a page left open and looked at again: newer data if there is any, else what it now has to say about its age
+async function lookedAtAgain() {
+  if (document.hidden || !DATA.meta || !(age() > STALE_H)) return;
+  const meta = await load("meta").catch(() => DATA.meta);
+  if (meta.generated_at !== DATA.meta.generated_at) location.reload();
+  else stale();
+}
+
 function chooseLang(lang) {
   LANG = lang === "zh" ? "zh" : "en";
   try { localStorage.setItem(LANG_KEY, LANG); } catch (err) { /* storage blocked: switch now, just not remembered */ }
@@ -473,6 +506,7 @@ function chooseLang(lang) {
   applyStatic();
   if (DATA.meta) {
     colophon();
+    stale();
     for (const t of TABS) RENDER[t]();
   }
 }
@@ -501,6 +535,7 @@ function bind() {
   });
   // 自動 follows the window across the breakpoint (also when the viewport changes back after leaving 電腦)
   WIDE.addEventListener("change", () => { if (document.documentElement.dataset.layout === "auto") applyLayout("auto"); });
+  document.addEventListener("visibilitychange", lookedAtAgain);
   $(".tabs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-tab]");
     if (b) show(b.dataset.tab);
@@ -546,6 +581,7 @@ async function init() {
   }
   $("#mast-date").textContent = longDate(DATA.meta.day);
   colophon();
+  stale();
   for (const t of TABS) RENDER[t]();
   show(location.hash.slice(1));
 }

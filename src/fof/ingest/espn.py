@@ -1,14 +1,15 @@
 """ESPN's public scoreboard and game summaries: where the morning run reads last night's games when
 stats.nba.com does not answer.
 
-Since 2026-11-11 stats.nba.com serves browsers but leaves every scripted request hanging (the laptop's
-own, whatever it sends). We do not dress up as a browser to get past that: each run asks stats.nba.com
-once and, when it does not answer, reads ESPN's public JSON instead, saying who it is.
+Since 2026-11-11 stats.nba.com serves browsers but leaves scripted requests hanging for days at a time.
+Ours carry the browser-style headers these endpoints are usually called with (http.USER_AGENT,
+nbastats.STATS_HEADERS); nothing more is tried to get past the silence: each run asks once and, when there
+is no answer, reads ESPN's public JSON instead, saying who it is.
 
 ESPN has the schedule, scores, box scores and play-by-play, but not the tracking data (passes, touches,
-catch-and-shoot, closest defender) or the shot chart's zones, so the fun facts built on those keep their
-last stats.nba.com numbers until it answers again. Everything is converted into the stats.nba.com shapes
-the rest of the pipeline reads, marked "source": "espn", with NBA ids:
+catch-and-shoot, closest defender), so the fun facts built on that keep their last stats.nba.com numbers
+until it answers again; shot zones are worked out from the play-by-play (fof.store.zones). Everything is
+converted into the stats.nba.com shapes the rest of the pipeline reads, marked "source": "espn", with NBA ids:
 - games are matched on (ET date, home, away) in the last stats.nba.com schedule, whose status, score and
   tip time ESPN keeps current (a game made up on another date is found by its teams; an NBA Cup knockout
   game fills that date's open slot);
@@ -23,6 +24,7 @@ import json
 import logging
 import math
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode
@@ -32,7 +34,7 @@ from ..store import raw
 from ..store.load import seconds as _seconds
 from ..store.stints import bare, norm
 from . import nbastats as ns
-from .http import fetch
+from .http import FetchError, fetch
 
 BASE = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
 HEADERS = {"User-Agent": "fact-or-fluke/1.0 (personal, non-commercial)", "Accept": "application/json"}
@@ -92,23 +94,30 @@ def summary(event_id: str) -> dict:
 
 # --- schedule ------------------------------------------------------------------------------------------
 
-def schedule(base: dict, base_day: date, day: date) -> dict:
+def schedule(base: dict, base_day: date, day: date, also: Iterable[date] = ()) -> dict:
     """`base` (the stats.nba.com schedule archived on base_day, or an earlier patch of it) with ESPN's status,
-    score and tip time for every game from PATCH_BACK days before base_day through `day`."""
+    score and tip time for every game from PATCH_BACK days before base_day through `day`. `also`: earlier dates
+    whose games are to be found on ESPN too (one it does not answer for is left as it was)."""
     sched = copy.deepcopy(base)
     games = [g for gd in sched["leagueSchedule"]["gameDates"] for g in gd["games"]]
     teams = {side["teamTricode"]: {k: side.get(k) for k in ("teamId", "teamName", "teamCity", "teamTricode",
                                                              "teamSlug")}
              for g in games for side in (g["homeTeam"], g["awayTeam"]) if side.get("teamTricode")}
-    d = base_day - timedelta(days=PATCH_BACK)
-    while d <= day:
-        for e in scoreboard(d).get("events", []):
+    first = base_day - timedelta(days=PATCH_BACK)
+    boards = []
+    for d in sorted(d for d in set(also) if d < first):
+        try:
+            boards.append(scoreboard(d))
+        except FetchError as e:
+            log.warning("ESPN scoreboard %s: %s", d, e)
+    boards += [scoreboard(first + timedelta(days=i)) for i in range((day - first).days + 1)]
+    for sb in boards:
+        for e in sb.get("events", []):
             g = _match(e, games, teams)
             if g is None:
                 log.warning("ESPN game %s (%s) matches no game in the schedule", e.get("id"), e.get("shortName"))
             else:
                 _patch(g, e)
-        d += timedelta(days=1)
     sched["source"] = "espn"
     return sched
 
@@ -208,8 +217,15 @@ def rosters(ids: Ids, teams: dict[str, int]) -> dict:
         elif r.get("ROSTER_STATUS") == 1:
             r.update(ROSTER_STATUS=0)
     ids.save()
+    kept = [r for pid, r in rows.items() if pid < ESPN_ID_BASE or pid in seen]      # a stand-in goes with his real id
     return {"source": "espn", "resultSets": [{"name": "PlayerIndex", "headers": headers,
-                                              "rowSet": [[r.get(h) for h in headers] for r in rows.values()]}]}
+                                              "rowSet": [[r.get(h) for h in headers] for r in kept]}]}
+
+
+def real_ids(stand_ins: list[tuple[int, str, int]], index: list[dict]) -> dict[int, int]:
+    """{stand-in id: NBA person id} for those of the players (stand-in id, full name, team id) `index` has by now."""
+    ids = Ids(index)
+    return {pid: real for pid, name, tid in stand_ins if (real := ids.by_name(name, tid, whole=True))}
 
 
 @dataclass
@@ -233,11 +249,12 @@ class Ids:
     """ESPN athlete id -> NBA person id, archived at raw/espn/ids."""
 
     def __init__(self, index: list[dict]):
-        self.map: dict[int, int] = ({int(k): int(v) for k, v in raw.load("espn", "ids").items()}
-                                    if raw.exists("espn", "ids") else {})
-        self.index = index
+        saved = raw.load("espn", "ids") if raw.exists("espn", "ids") else {}
+        # stand-in ids are never kept or found by name, so a player gets his real one as soon as the index has it
+        self.map: dict[int, int] = {int(k): int(v) for k, v in saved.items() if int(v) < ESPN_ID_BASE}
+        self.index = [r for r in index if r["PERSON_ID"] < ESPN_ID_BASE]
         self.by_id = {r["PERSON_ID"]: r for r in index}
-        self.dirty = False
+        self.dirty = len(self.map) < len(saved)
 
     def save(self) -> None:
         if self.dirty:
@@ -251,10 +268,11 @@ class Ids:
             self.map[espn_id] = pid
             self.dirty = True
 
-    def by_name(self, name: str, team_id: int | None) -> int | None:
+    def by_name(self, name: str, team_id: int | None, whole: bool = False) -> int | None:
         """The index player with this name: the only one, else the one on this team (or on a roster); then
-        without a Jr./III; then a teammate with the same family name and initial ("Nic" = Nicolas Claxton), or
-        the only teammate with that family name ("Bub" = Carlton Carrington)."""
+        without a Jr./III; then (unless `whole` names are asked for) a teammate with the same family name and
+        initial ("Nic" = Nicolas Claxton), or the only teammate with that family name ("Bub" = Carlton
+        Carrington)."""
         def full(r):
             return f'{r["PLAYER_FIRST_NAME"]} {r["PLAYER_LAST_NAME"]}'.strip()
 
@@ -267,7 +285,7 @@ class Ids:
         found = pick([r for r in self.index if norm(full(r)) == norm(name)])
         if found is None:
             found = pick([r for r in self.index if norm(bare(full(r))) == norm(bare(name))])
-        if found is None and team_id:
+        if found is None and team_id and not whole:
             first, family = _split(name)
             mates = [r for r in self.index if r.get("TEAM_ID") == team_id
                      and norm(bare(r["PLAYER_LAST_NAME"])) == norm(bare(family))]
@@ -500,9 +518,10 @@ def to_pbp(sm: dict, g: dict, who: dict[int, Who], ids: Ids) -> dict:
 
 
 def game(g: dict, season: str, ids: Ids) -> None:
-    """Archive one finished game (schedule entry with its espnId) as stats.nba.com box score and play-by-play."""
+    """Archive one finished game (schedule entry with its espnId) as stats.nba.com box score and play-by-play,
+    whichever of the two is not there yet."""
     sm = summary(g["espnId"])
     box, who = to_box(sm, g, ids)
-    pbp = to_pbp(sm, g, who, ids)
-    raw.save(box, "games", season, "box", g["gameId"])
-    raw.save(pbp, "games", season, "pbp", g["gameId"])
+    for kind, doc in (("box", box), ("pbp", to_pbp(sm, g, who, ids))):
+        if not raw.exists("games", season, kind, g["gameId"]):
+            raw.save(doc, "games", season, kind, g["gameId"])

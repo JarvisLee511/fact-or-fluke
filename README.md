@@ -36,7 +36,7 @@ ledger stays on paper.
 
 | Step | What happens |
 |---|---|
-| Collect | Box scores, play-by-play and tracking dashboards from stats.nba.com (ESPN's public scoreboard, box scores and play-by-play when it does not answer); the official NBA injury report (PDF); odds from 5 Massachusetts sportsbooks via The Odds API. Raw responses are kept immutable (`data/raw/**.json.gz`) and DuckDB is rebuilt from them |
+| Collect | Box scores, play-by-play and tracking dashboards from stats.nba.com (ESPN's public scoreboard, box scores and play-by-play when it does not answer), for last night and for any earlier game still missing; the official NBA injury report (PDF); odds from 5 Massachusetts sportsbooks via The Odds API. Raw responses are kept immutable (`data/raw/**.json.gz`) and DuckDB is rebuilt from them |
 | Lineups | Who was on the floor for every possession, rebuilt from play-by-play substitutions: 12,915 of 12,956 games (99.7%) pass the checks (each player's minutes within 5 seconds of the box score, and the score consistent) |
 | Player impact | Offensive and defensive RAPM, a ridge regression over 396K lineup stints (λ = 4000, seasons weighted ×0.7 going back three), with box-score priors fitted in the same equation |
 | Expected minutes | From the latest official injury report (5,503 reports and 573,580 rows parsed since 2019) and today's roster |
@@ -48,26 +48,37 @@ Scale: 11 seasons (2016-17 to 2026-27), 14,825 games, 6.0M play-by-play events.
 
 ## Automation
 
-- A Windows scheduled task runs `scripts/daily.py` every 30 minutes from 6:00 to 12:30 ET and
+- A Windows scheduled task runs `scripts/daily.py` every 30 minutes from 6:00 to 13:00 ET and
   proceeds once last night's tracking data is out. Predictions are logged before tip-off to an
   append-only ledger in a separate private repo, so the record cannot be edited after the fact.
+- A missed morning is made good by the next run, however long the gap: it looks for finished games
+  without a box score or play-by-play, dates without a shot chart and players whose passing data is
+  behind, and asks for those too. The runs after a finished day repeat a push GitHub refused and
+  redeploy a page that still shows yesterday; the page itself says when its data is over 30 hours old.
 - stats.nba.com does not answer cloud runners, so the heavy work runs locally. A private
   GitHub Actions repo snapshots odds and watches pre-game injury reports, recomputing a game's
-  probability from the morning's saved table when a report changes.
-- Since November 2026 stats.nba.com does not answer scripts on the laptop either (browsers still
-  get through; the run does not imitate one). When it does not answer, the morning run reads ESPN's
-  public JSON and converts it into the same schema: games matched to NBA game ids, players to NBA
+  probability from the morning's saved table when a report changes: every 15 minutes from 16:00 ET
+  to the last tip, and in the three hours before an afternoon game.
+- Since November 2026 stats.nba.com often leaves the laptop's requests unanswered as well, for days at
+  a time, while browsers get through. Those requests carry a browser-style user agent and an nba.com
+  referer, the usual way to call these endpoints; nothing more is tried to get past the silence. The
+  morning run asks once and, without an answer, reads ESPN's public JSON (under this project's own
+  name) and converts it into the same schema: games matched to NBA game ids, players to NBA
   person ids (learned from games both sources have, then by name), play-by-play rewritten in
   stats.nba.com's conventions with the score recounted from the scoring plays. Checked on 147 games
   both sources have: all matched, rebuilt lineups identical in 139 (the rest fail the lineup check
   and are left out of RAPM, as before), next-day win probabilities within 0.8 points.
+- Games without a shot chart get their shot zones from the play-by-play coordinates. The same lines on
+  the floor give the shot chart's own zone for 55,704 of 55,706 shots from stats.nba.com's play-by-play,
+  and for 98.2% of 25,779 shots from ESPN's, which places shots to the foot.
 
 ## Known limits
 
-- GitHub's scheduler runs far fewer of the 15-minute evening checks than it is asked to, so
-  pre-game updates can be missed; the morning prediction does not depend on them.
-- Tracking data (passes, touches, catch-and-shoot, closest defender) and shot-chart zones exist only
-  on stats.nba.com: on ESPN days those fun facts keep their last stats.nba.com numbers.
+- GitHub's own scheduler starts only a few of the 15-minute checks it is asked for, so a Cloudflare
+  timer starts them. When it fails, pre-game updates can be missed and the next morning's email says
+  so; the morning prediction does not depend on them.
+- Tracking data (passes, touches, catch-and-shoot, closest defender) exists only on stats.nba.com: on
+  ESPN days those fun facts keep their last stats.nba.com numbers.
 - Historical odds for the backtest come from a public dataset whose open/close timing is not
   documented. They are used for internal evaluation only and are not published.
 - Not affiliated with the NBA. Analysis and entertainment, not betting advice; every bet on
@@ -80,10 +91,10 @@ src/fof/ingest/   fetchers, plus the parser for the injury-report PDFs
 src/fof/store/    raw files -> DuckDB, lineup stints
 src/fof/model/    Elo baseline, RAPM, expected minutes, the player model
 src/fof/facts/    pattern families, evidence, standings, Fluke verdicts
-src/fof/          daily run, scorecard, publishing, email
+src/fof/          daily run, pre-game watch, scorecard, publishing, email
 site/             the static site (no framework, no build step)
 scripts/          daily entry point, backfills, backtest, model fitting
-tests/            58 tests
+tests/            121 tests
 ```
 
 ## Run it
@@ -96,4 +107,5 @@ python scripts/backfill.py                # one-time history pull (hours; resuma
 python scripts/build_db.py                # rebuild DuckDB from the raw files
 python scripts/backtest.py                # the walk-forward table above
 python scripts/daily.py                   # what the scheduled task runs
+python scripts/rebuild_standings.py       # after a change to the fun facts: rebuild and write the site again
 ```

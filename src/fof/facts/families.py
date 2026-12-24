@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from datetime import date, timedelta
 
 import duckdb
 import numpy as np
@@ -58,7 +59,6 @@ TOUCH = {  # measure, touches column, prefix of the FGA / passes columns
 ROLE_PEERS = 30          # how many of the closest players make up a role baseline
 ROLE_MIN_MINUTES = 200   # this season plus last, so two weeks in a player's role still comes mostly from last year
 PEER_MIN_N = 20          # a peer's own sample must be at least this big to count in the pooled rate
-REG = "g.season = ? and g.season_type = 'Regular Season'"
 
 
 def base_family(family: str) -> str:
@@ -74,15 +74,15 @@ def _flip_name(last_first: str) -> str:
     return f"{first.strip()} {last.strip()}".strip() if first else last_first
 
 
-def role_vectors(con: duckdb.DuckDBPyConnection, season: str) -> dict[int, np.ndarray]:
+def role_vectors(con: duckdb.DuckDBPyConnection, season: str, day: date) -> dict[int, np.ndarray]:
     """Standardised (shot volume, assists, rebounds per 36 minutes; height) per player, over this season and
-    the one before."""
+    the one before, up to the morning of `day`."""
     rows = con.execute("""
         select pg.player_id, sum(pg.seconds) / 60.0, sum(pg.fga), sum(pg.fta), sum(pg.tov), sum(pg.ast),
                sum(pg.reb), any_value(pl.height)
         from player_games pg join games g using (game_id) left join players pl on pl.player_id = pg.player_id
-        where g.season in (?, ?) and g.season_type = 'Regular Season' group by 1""",
-                       [season, previous_season(season)]).fetchall()
+        where g.season in (?, ?) and g.season_type = 'Regular Season' and g.game_date < ? group by 1""",
+                       [season, previous_season(season), day]).fetchall()
     raw = {}
     for pid, mins, fga, fta, tov, ast, reb, height in rows:
         if not mins or mins < ROLE_MIN_MINUTES or not height or "-" not in height:
@@ -98,37 +98,44 @@ def role_vectors(con: duckdb.DuckDBPyConnection, season: str) -> dict[int, np.nd
 
 
 class Context:
-    """Per-season lookups shared by the builders."""
+    """Per-season lookups shared by the builders, as of the morning of `day`: the games before it and the
+    snapshots taken by then (standings.replay looks at past mornings the same way)."""
 
-    def __init__(self, con: duckdb.DuckDBPyConnection, season: str):
-        self.con, self.season = con, season
+    def __init__(self, con: duckdb.DuckDBPyConnection, season: str, day: date | None = None):
+        self.con, self.season, self.day = con, season, day or date.max - timedelta(days=1)
+        # the regular-season games `g` before that morning; takes the season as its one parameter
+        self.reg = f"g.season = ? and g.season_type = 'Regular Season' and g.game_date < date '{self.day}'"
         rows = con.execute(f"""
-            select pg.player_id, any_value(pg.name), arg_max(pg.team_code, g.tip_utc), sum(pg.fg3a), sum(pg.fga)
-            from player_games pg join games g using (game_id) where {REG} group by pg.player_id""",
+            select pg.player_id, any_value(pg.name), arg_max(pg.team_code, g.tip_utc)
+            from player_games pg join games g using (game_id) where {self.reg} group by pg.player_id""",
                            [season]).fetchall()
         self.name = {r[0]: r[1] for r in rows}
         self.team = {r[0]: r[2] for r in rows}
-        self.fg3a = {r[0]: r[3] for r in rows}
-        self.role = role_vectors(con, season)
+        self.role = role_vectors(con, season, self.day)
 
-    def dash_as_of(self, measure: str):
-        """The morning of the newest tracking snapshot (it covers the games before that day)."""
-        return self.con.execute("select max(as_of) from dash where season = ? and measure = ?",
-                                [self.season, measure]).fetchone()[0]
+    def dash(self, *measures: str) -> list[dict[int, dict]]:
+        """Each measure's rows by player, all from one tracking snapshot: the newest that has every one of them (it
+        covers the games before its day)."""
+        as_of = self.con.execute("""
+            select max(as_of) from (select as_of from dash where season = ? and list_contains(?, measure) and as_of <= ?
+                                    group by 1 having count(distinct measure) = ?)""",
+                                 [self.season, list(measures), self.day, len(measures)]).fetchone()[0]
+        out: dict[str, dict[int, dict]] = {m: {} for m in measures}
+        for m, pid, data in self.con.execute("""
+                select measure, player_id, data from dash
+                where season = ? and list_contains(?, measure) and as_of = ?""",
+                                             [self.season, list(measures), as_of]).fetchall():
+            out[m][pid] = json.loads(data)
+        return list(out.values())
 
-    def dash(self, measure: str) -> list[dict]:
-        as_of = self.dash_as_of(measure)
-        if as_of is None:
-            return []
-        return [json.loads(d) for (d,) in self.con.execute(
-            "select data from dash where season = ? and measure = ? and as_of = ?",
-            [self.season, measure, as_of]).fetchall()]
-
-    def fg3a_before(self, day) -> dict[int, int]:
-        """Each player's regular-season threes tried in games before `day`."""
-        return dict(self.con.execute(f"""
-            select pg.player_id, sum(pg.fg3a) from player_games pg join games g using (game_id)
-            where {REG} and g.game_date < ? group by 1""", [self.season, day]).fetchall())
+    def passes(self, columns: str) -> list[tuple]:
+        """`columns` of the passes received (p), each player's newest snapshot: only those who played since are
+        asked for again each morning."""
+        return self.con.execute(f"""
+            select {columns} from passes p where season = ? and as_of = (
+                select max(as_of) from passes q
+                where q.season = p.season and q.player_id = p.player_id and q.as_of <= ?)""",
+                                [self.season, self.day]).fetchall()
 
     def who(self, pid: int, fallback: str = "") -> tuple[str, str]:
         return self.name.get(pid, fallback), self.team.get(pid, "")
@@ -167,75 +174,64 @@ def peer_baseline(ctx: Context, rows: list[tuple]) -> dict[int, tuple[float, lis
 
 
 def passes(ctx: Context) -> list[dict]:
-    # only players who played last night are re-fetched each morning, so take each player's newest snapshot
-    rows = ctx.con.execute("""
-        select player_id, passer_id, passer_name, fgm, fga, fg3m, fg3a from passes p
-        where season = ? and as_of = (select max(as_of) from passes q
-                                      where q.season = p.season and q.player_id = p.player_id)""",
-                           [ctx.season]).fetchall()
-    if not rows:
-        return []
-    tot = defaultdict(lambda: [0, 0, 0, 0])
-    for pid, _, _, fgm, fga, fg3m, fg3a in rows:
-        t = tot[pid]
-        t[0] += fgm or 0; t[1] += fga or 0; t[2] += fg3m or 0; t[3] += fg3a or 0
+    pairs, tot = defaultdict(lambda: [0, 0, 0, 0]), defaultdict(lambda: [0, 0, 0, 0])
+    passer = {}
+    for pid, passer_id, name, *shots in ctx.passes("player_id, passer_id, passer_name, fgm, fga, fg3m, fg3a"):
+        passer[passer_id] = name
+        for i, v in enumerate(shots):           # two rows for a pair that has played together on two teams
+            pairs[pid, passer_id][i] += v or 0
+            tot[pid][i] += v or 0
     out = []
-    for pid, passer_id, passer_name, fgm, fga, fg3m, fg3a in rows:
+    for (pid, passer_id), (fgm, fga, fg3m, fg3a) in pairs.items():
         for fam, k, n, K, N in (("pass_3p", fg3m, fg3a, tot[pid][2], tot[pid][3]),
                                 ("pass_fg", fgm, fga, tot[pid][0], tot[pid][1])):
-            k, n = k or 0, n or 0
             if n < 1 or N - n < 30:
                 continue
             out.append(_cand(fam, ctx, pid, k, n, (K - k) / (N - n), n0=N - n, other=passer_id,
-                             group="pass", passer=_flip_name(passer_name), k0=K - k))
+                             group="pass", passer=_flip_name(passer[passer_id]), k0=K - k))
     return out
 
 
 def assists(ctx: Context) -> list[dict]:
-    """Share of P's assists that go to R, vs the share of everyone else's assists (to anyone but P) that go to R."""
-    rows = ctx.con.execute("""
-        select player_id, passer_id, ast from passes p
-        where season = ? and as_of = (select max(as_of) from passes q
-                                      where q.season = p.season and q.player_id = p.player_id)""",
-                           [ctx.season]).fetchall()
-    pairs = [(r, p, a or 0) for r, p, a in rows if r != p and ctx.team.get(r) and ctx.team.get(r) == ctx.team.get(p)]
-    given, got, team = defaultdict(int), defaultdict(int), defaultdict(int)
-    for r, p, a in pairs:
-        given[p] += a; got[r] += a; team[ctx.team[p]] += a
+    """Share of P's assists that go to R, vs the share of everyone else's assists (to anyone but P) that go to R.
+    Two teammates of today are compared over all of their team's assists this season: those to and from players
+    traded away since, or arrived since, count too."""
+    rows = [(r, p, t, a or 0) for r, p, t, a in ctx.passes("player_id, passer_id, team_code, ast") if r != p]
+    given, got, team, everywhere = defaultdict(int), defaultdict(int), defaultdict(int), defaultdict(int)
+    for r, p, t, a in rows:
+        given[p, t] += a; got[r, t] += a; team[t] += a; everywhere[p] += a
     out = []
-    for r, p, a in pairs:
-        n0 = team[ctx.team[p]] - given[p] - got[p]
-        if n0 > 0 and given[p]:
-            out.append(_cand("ast_partner", ctx, p, a, given[p], (got[r] - a) / n0, n0=n0, other=r,
-                             receiver=ctx.name.get(r, ""), k0=got[r] - a))
+    for r, p, t, a in rows:
+        n, n0 = given[p, t], team[t] - given[p, t] - got[p, t]
+        if ctx.team.get(r) == ctx.team.get(p) == t and n and n0 > 0:
+            out.append(_cand("ast_partner", ctx, p, a, n, (got[r, t] - a) / n0, n0=n0, other=r,
+                             receiver=ctx.name.get(r, ""), k0=got[r, t] - a,
+                             **({"since_trade": t} if everywhere[p] > n else {})))
     return out
 
 
 def touches(ctx: Context) -> list[dict]:
     out = []
     for touch, (measure, tcol, pre) in TOUCH.items():
-        rows = ctx.dash(measure)
-        names = {r["PLAYER_ID"]: r["PLAYER_NAME"] for r in rows}
+        rows, = ctx.dash(measure)
         for action, col in (("shoot", f"{pre}_FGA"), ("pass", f"{pre}_PASSES")):
-            data = [(r["PLAYER_ID"], r.get(col) or 0, r.get(tcol) or 0) for r in rows if r.get(tcol)]
+            data = [(pid, r.get(col) or 0, r.get(tcol) or 0) for pid, r in rows.items() if r.get(tcol)]
             base = peer_baseline(ctx, data)
             for pid, k, n in data:
                 if pid in base:
                     out.append(_cand(f"touch_{action}:{touch}", ctx, pid, k, n, base[pid][0], other=touch,
-                                     group="touch", touch=touch, peers=base[pid][1], fallback_name=names[pid]))
+                                     group="touch", touch=touch, peers=base[pid][1],
+                                     fallback_name=rows[pid]["PLAYER_NAME"]))
     return out
 
 
 def shooting_style(ctx: Context) -> list[dict]:
-    cs = {r["PLAYER_ID"]: r for r in ctx.dash("CatchShoot")}
-    pu = {r["PLAYER_ID"]: r for r in ctx.dash("PullUpShot")}
+    cs, pu = ctx.dash("CatchShoot", "PullUpShot")
     out = []
-    # the snapshot's catch-and-shoot threes over the threes tried by the snapshot's day: when the box scores run
-    # further (tracking data late, or stats.nba.com down and the games from ESPN), the share would shrink for all
-    as_of = ctx.dash_as_of("CatchShoot")
-    fg3a = ctx.fg3a_before(as_of) if as_of else ctx.fg3a
-    share = [(pid, r.get("CATCH_SHOOT_FG3A") or 0, fg3a.get(pid) or 0) for pid, r in cs.items()]
-    share = [(pid, min(k, n), n) for pid, k, n in share if n]
+    # both kinds of three from one tracking snapshot: the box scores can be games behind it or ahead of it (and
+    # leave out the few threes that are neither, taken after holding the ball without a dribble)
+    share = [(pid, r.get("CATCH_SHOOT_FG3A") or 0, pu.get(pid, {}).get("PULL_UP_FG3A") or 0) for pid, r in cs.items()]
+    share = [(pid, catch, catch + pull) for pid, catch, pull in share if catch + pull]
     base = peer_baseline(ctx, share)
     for pid, k, n in share:
         if pid in base:
@@ -251,11 +247,10 @@ def shooting_style(ctx: Context) -> list[dict]:
 
 
 def tight_defense(ctx: Context) -> list[dict]:
-    rows = ctx.dash("CloseDef_0-2")
-    data = [(r["PLAYER_ID"], r.get("FGM") or 0, r.get("FGA") or 0) for r in rows if r.get("FGA")]
+    rows, = ctx.dash("CloseDef_0-2")
+    data = [(pid, r.get("FGM") or 0, r.get("FGA") or 0) for pid, r in rows.items() if r.get("FGA")]
     base = peer_baseline(ctx, data)
-    names = {r["PLAYER_ID"]: r["PLAYER_NAME"] for r in rows}
-    return [_cand("tight_fg", ctx, pid, k, n, base[pid][0], peers=base[pid][1], fallback_name=names[pid])
+    return [_cand("tight_fg", ctx, pid, k, n, base[pid][0], peers=base[pid][1], fallback_name=rows[pid]["PLAYER_NAME"])
             for pid, k, n in data if pid in base]
 
 
@@ -265,7 +260,8 @@ def corners(ctx: Context) -> list[dict]:
                sum((zone_basic = 'Left Corner 3')::int), sum((zone_basic in ('Left Corner 3', 'Right Corner 3'))::int),
                sum((zone_basic in ('Left Corner 3', 'Right Corner 3') and made)::int),
                sum((zone_basic = 'Above the Break 3')::int), sum((zone_basic = 'Above the Break 3' and made)::int)
-        from shots where season = ? and season_type = 'Regular Season' group by player_id""", [ctx.season]).fetchall()
+        from shots where season = ? and season_type = 'Regular Season' and game_date < ? group by player_id""",
+                           [ctx.season, ctx.day]).fetchall()
     left_total = sum(r[1] for r in rows)
     corner_total = sum(r[2] for r in rows)
     out = []
@@ -281,8 +277,8 @@ def zones(ctx: Context) -> list[dict]:
     """Accuracy at the rim and from mid-range, against his role peers."""
     rows = ctx.con.execute("""
         select player_id, zone_basic, count(*) filter (where made), count(*) from shots
-        where season = ? and season_type = 'Regular Season' and zone_basic in ('Restricted Area', 'Mid-Range')
-        group by 1, 2""", [ctx.season]).fetchall()
+        where season = ? and season_type = 'Regular Season' and game_date < ?
+          and zone_basic in ('Restricted Area', 'Mid-Range') group by 1, 2""", [ctx.season, ctx.day]).fetchall()
     out = []
     for zone, tag in (("Restricted Area", "rim"), ("Mid-Range", "mid")):
         data = [(pid, k, n) for pid, z, k, n in rows if z == zone]
@@ -294,14 +290,14 @@ def zones(ctx: Context) -> list[dict]:
 
 # every field goal from play-by-play, flagged clutch: 4th quarter or overtime, last 5 minutes, within 5 points
 # before the shot (the score on a made shot already includes it)
-CLUTCH = f"""
+CLUTCH = """
     with p as (
         select p.game_id, p.team_id, p.person_id, p.period, p.location, p.shot_value, p.is_fg,
                p.shot_result = 'Made' as made,
                max(p.score_home) over w as sh, max(p.score_away) over w as sa,
                cast(regexp_extract(p.clock, 'PT([0-9]+)M', 1) as int) * 60
                  + cast(regexp_extract(p.clock, 'M([0-9.]+)S', 1) as double) as secs
-        from pbp p join games g using (game_id) where {REG}
+        from pbp p join games g using (game_id) where {reg}
         window w as (partition by p.game_id order by p.action_number rows between unbounded preceding and current row)),
     s as (
         select game_id, team_id, person_id, made,
@@ -313,7 +309,8 @@ CLUTCH = f"""
 def clutch(ctx: Context) -> list[dict]:
     """Clutch accuracy against his own the rest of the time, after the league-wide clutch drop; and who takes
     over his team's shots."""
-    acc = ctx.con.execute(CLUTCH + """
+    shots = CLUTCH.format(reg=ctx.reg)
+    acc = ctx.con.execute(shots + """
         select person_id, count(*) filter (where clutch and made), count(*) filter (where clutch),
                count(*) filter (where not clutch and made), count(*) filter (where not clutch)
         from s group by 1""", [ctx.season]).fetchall()
@@ -324,7 +321,7 @@ def clutch(ctx: Context) -> list[dict]:
         out += [_cand("clutch_fg", ctx, pid, k, n, k0 / n0 * league_clutch / league_other, n0=n0, k0=k0,
                       own=k0 / n0, league_clutch=league_clutch, league_other=league_other)
                 for pid, k, n, k0, n0 in acc if n and n0]
-    use = ctx.con.execute(CLUTCH + """,
+    use = ctx.con.execute(shots + """,
         gp as (select game_id, player_id, team_id from player_games where seconds > 0),
         tm as (select game_id, team_id, count(*) filter (where clutch) as tc, count(*) filter (where not clutch) as tn
                from s group by 1, 2),
@@ -347,7 +344,7 @@ def free_throws(ctx: Context) -> list[dict]:
                count(*) filter (where p.sub_type = 'Free Throw 1 of 2' and p.made),
                count(*) filter (where p.sub_type = 'Free Throw 1 of 2')
         from (select *, description not ilike '%MISS%' as made from pbp where action_type = 'Free Throw') p
-        join games g using (game_id) where {REG} group by 1""", [ctx.season]).fetchall()
+        join games g using (game_id) where {ctx.reg} group by 1""", [ctx.season]).fetchall()
     return [_cand("ft_2nd", ctx, pid, k, n, k0 / n0, n0=n0, k0=k0) for pid, k, n, k0, n0 in rows if n and n0]
 
 
@@ -357,9 +354,9 @@ def sides(ctx: Context) -> list[dict]:
         select player_id,
                count(*) filter (where zone_area like 'Left%' and made), count(*) filter (where zone_area like 'Left%'),
                count(*) filter (where zone_area like 'Right%' and made), count(*) filter (where zone_area like 'Right%')
-        from shots where season = ? and season_type = 'Regular Season'
+        from shots where season = ? and season_type = 'Regular Season' and game_date < ?
           and zone_basic in ('Left Corner 3', 'Right Corner 3', 'Above the Break 3') group by 1""",
-                           [ctx.season]).fetchall()
+                           [ctx.season, ctx.day]).fetchall()
     return [_cand("side_3p", ctx, pid, k, n, k0 / n0, n0=n0, k0=k0) for pid, k, n, k0, n0 in rows if n and n0]
 
 
@@ -368,7 +365,7 @@ def home_away(ctx: Context) -> list[dict]:
     for pid, home, *v in ctx.con.execute(f"""
             select pg.player_id, pg.team_id = g.home_id, sum(pg.fg3m), sum(pg.fg3a), sum(pg.fgm), sum(pg.fga)
             from player_games pg join games g using (game_id)
-            where {REG} and not coalesce(g.neutral, false) group by 1, 2""", [ctx.season]).fetchall():
+            where {ctx.reg} and not coalesce(g.neutral, false) group by 1, 2""", [ctx.season]).fetchall():
         by[pid][home] = [x or 0 for x in v]
     out = []
     for pid, v in by.items():
@@ -388,7 +385,7 @@ def halves(ctx: Context) -> list[dict]:
         select p.person_id,
                count(*) filter (where p.period in (3, 4) and p.shot_result = 'Made'), count(*) filter (where p.period in (3, 4)),
                count(*) filter (where p.period in (1, 2) and p.shot_result = 'Made'), count(*) filter (where p.period in (1, 2))
-        from pbp p join games g using (game_id) where {REG} and p.is_fg and p.person_id is not null group by 1""",
+        from pbp p join games g using (game_id) where {ctx.reg} and p.is_fg and p.person_id is not null group by 1""",
                            [ctx.season]).fetchall()
     return [_cand("half_fg", ctx, pid, k, n, k0 / n0, n0=n0, k0=k0) for pid, k, n, k0, n0 in rows if n and n0]
 
@@ -398,9 +395,10 @@ def _team_games(ctx: Context) -> list[tuple]:
     return ctx.con.execute(f"""
         with t as (
             select game_id, game_date, home_id as team_id, home_code as code, home_score > away_score as won
-            from games g where {REG} and status = 3
+            from games g where {ctx.reg} and status = 3
             union all
-            select game_id, game_date, away_id, away_code, away_score > home_score from games g where {REG} and status = 3)
+            select game_id, game_date, away_id, away_code, away_score > home_score
+            from games g where {ctx.reg} and status = 3)
         select game_id, team_id, code, won,
                coalesce(date_diff('day', lag(game_date) over (partition by team_id order by game_date), game_date) = 1,
                         false)
@@ -419,7 +417,7 @@ def back_to_back(ctx: Context) -> list[dict]:
     player = defaultdict(lambda: [0, 0, 0, 0])
     for gid, tid, pid, fgm, fga in ctx.con.execute(f"""
             select pg.game_id, pg.team_id, pg.player_id, pg.fgm, pg.fga from player_games pg join games g using (game_id)
-            where {REG}""", [ctx.season]).fetchall():
+            where {ctx.reg}""", [ctx.season]).fetchall():
         t, i = player[pid], (0 if (gid, tid) in b2b else 2)
         t[i] += fgm or 0; t[i + 1] += fga or 0
     out += [_cand("b2b_fg", ctx, pid, k, n, k0 / n0, n0=n0, k0=k0) for pid, (k, n, k0, n0) in player.items() if n and n0]
@@ -431,7 +429,7 @@ def quarters(ctx: Context) -> list[dict]:
     rows = ctx.con.execute(f"""
         with s as (
             select p.game_id, p.period, max(p.score_home) as sh, max(p.score_away) as sa
-            from pbp p join games g using (game_id) where {REG} and g.status = 3 and p.period <= 4 group by 1, 2),
+            from pbp p join games g using (game_id) where {ctx.reg} and g.status = 3 and p.period <= 4 group by 1, 2),
         e as (select game_id, period, max(sh) over w as sh, max(sa) over w as sa from s
               window w as (partition by game_id order by period rows between unbounded preceding and current row))
         select e.period, g.home_id, g.home_code, g.away_id, g.away_code,
@@ -460,7 +458,7 @@ def hot_hand(ctx: Context) -> list[dict]:
         with s as (
             select p.person_id, p.shot_result = 'Made' as made,
                    lag(p.shot_result = 'Made') over (partition by p.game_id, p.person_id order by p.action_number) as prev
-            from pbp p join games g using (game_id) where {REG} and p.is_fg and p.person_id is not null)
+            from pbp p join games g using (game_id) where {ctx.reg} and p.is_fg and p.person_id is not null)
         select person_id, count(*) filter (where prev and made), count(*) filter (where prev),
                count(*) filter (where not prev and made), count(*) filter (where not prev)
         from s where prev is not null group by 1""", [ctx.season]).fetchall()
@@ -471,8 +469,8 @@ BUILDERS = [passes, assists, touches, shooting_style, tight_defense, corners, zo
             home_away, halves, back_to_back, quarters, hot_hand]
 
 
-def candidates(con: duckdb.DuckDBPyConnection, season: str) -> list[dict]:
-    ctx = Context(con, season)
+def candidates(con: duckdb.DuckDBPyConnection, season: str, day: date | None = None) -> list[dict]:
+    ctx = Context(con, season, day)
     out: list[dict] = []
     for build in BUILDERS:
         out += build(ctx)

@@ -3,6 +3,7 @@ refuses us we stop and report it, we never retry around a block."""
 from __future__ import annotations
 
 import gzip
+import http.client
 import json
 import os
 import random
@@ -65,7 +66,7 @@ def request(url: str, headers: dict | None = None, data: bytes | None = None, ti
             if 400 <= e.code < 500 and e.code != 429:
                 raise FetchError(url, e.code, e.read()) from None
             err = FetchError(url, e.code, e.read())
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (OSError, EOFError, http.client.HTTPException) as e:     # no answer, or one that broke off
             err = FetchError(url, None, str(e).encode())
         if attempt < retries:
             time.sleep(2 ** attempt * 2 + random.random())

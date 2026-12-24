@@ -9,17 +9,23 @@ Observing and fluke facts that fall back under the delta are dropped. Each statu
 kind's first, then every kind's second, ...) so one kind of fact cannot fill the page. Within a kind, listed
 and observing facts go by |z|, the more data behind a fact the higher it sits; Fluke verdicts go by how real
 they look (the fewest expected by luck first).
+
+When the way facts are counted is corrected (RULES), the season is replayed morning by morning under the new
+rules, so a fact that was only ever a counting mistake disappears instead of being "eliminated" by new games.
 """
 from __future__ import annotations
 
 import json
+import logging
 from datetime import date, timedelta
 
 import duckdb
 
+from ..config import today_et
 from . import evidence, families, text
 
 GRACE = timedelta(days=14)
+RULES = 2       # raise it when a family is counted differently: the next update replays the season (replay)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS facts (
@@ -34,7 +40,10 @@ ALTER TABLE facts ADD COLUMN IF NOT EXISTS verdict_zh VARCHAR;
 ALTER TABLE facts ADD COLUMN IF NOT EXISTS verdict_en VARCHAR;
 CREATE TABLE IF NOT EXISTS fact_history (
     day DATE, key VARCHAR, k INTEGER, n INTEGER, z DOUBLE, status VARCHAR, PRIMARY KEY (day, key));
+CREATE TABLE IF NOT EXISTS fact_rules (season VARCHAR PRIMARY KEY, version INTEGER, corrected_on DATE);
 """
+
+log = logging.getLogger(__name__)
 
 
 def evaluate(cands: list[dict]) -> list[dict]:
@@ -71,11 +80,58 @@ def evaluate(cands: list[dict]) -> list[dict]:
     return list(best.values())
 
 
-def update(con: duckdb.DuckDBPyConnection, season: str, day: date, season_label: str | None = None) -> dict:
-    """Recompute candidates for a season, advance every fact's status, persist, and report the changes."""
+def outdated(con: duckdb.DuckDBPyConnection, season: str) -> bool:
+    """The season's facts were last counted under other rules."""
     con.execute(SCHEMA)
-    label = season_label or season
-    cands = evaluate(families.candidates(con, season))
+    return con.execute("select version from fact_rules where season = ?", [season]).fetchall() != [(RULES,)]
+
+
+def update(con: duckdb.DuckDBPyConnection, season: str, day: date) -> dict:
+    """Recompute candidates for a season, advance every fact's status, persist, and report the changes."""
+    seen: dict = {}
+    if outdated(con, season):
+        try:
+            seen = replay(con, season, day)
+        except Exception:       # the morning goes on without it; the next update tries again
+            log.exception("the standings of %s were not replayed", season)
+    changes = _advance(con, evaluate(families.candidates(con, season, day)), season, day)
+    if seen:
+        con.executemany("update facts set first_seen = least(first_seen, ?) where key = ?",
+                        [(first, key) for key, first in seen.items()])
+    return changes
+
+
+def replay(con: duckdb.DuckDBPyConnection, season: str, day: date) -> dict:
+    """Write the season's standings before `day` again as today's rules would have: one update for each morning
+    they have had, on the games and snapshots of that morning. Worked out in a database of its own and then
+    swapped in, so a replay that fails changes nothing. -> the day each fact was first seen under the old rules."""
+    from ..store import db
+    ours = "split_part(key, '|', 2) = ?"        # every key names its season second
+    mornings = [d for (d,) in con.execute(f"select distinct day from fact_history where {ours} and day < ? order by 1",
+                                          [season, day]).fetchall()]
+    seen = dict(con.execute("select key, first_seen from facts where season = ?", [season]).fetchall())
+    aside = duckdb.connect()
+    aside.execute(SCHEMA)
+    for d in mornings:
+        _advance(aside, evaluate(families.candidates(con, season, d)), season, d)
+    facts, history = aside.execute("from facts").df(), aside.execute("from fact_history").df()
+    aside.close()
+    con.execute("begin")
+    try:
+        con.execute("delete from facts where season = ?", [season])
+        con.execute(f"delete from fact_history where {ours}", [season])
+        db.upsert(con, "facts", facts)
+        db.upsert(con, "fact_history", history)
+        db.upsert(con, "fact_rules", [dict(season=season, version=RULES, corrected_on=today_et() if seen else None)])
+        con.execute("commit")
+    except Exception:
+        con.execute("rollback")
+        raise
+    return seen
+
+
+def _advance(con: duckdb.DuckDBPyConnection, cands: list[dict], season: str, day: date) -> dict:
+    """One morning: move every fact on from the status it had to the one today's evaluated candidates give it."""
     cols = ["status", "first_seen", "listed_on", "eliminated_on", "below_since", "p_hat", "p0", "family"]
     old = {r[0]: dict(zip(cols, r[1:])) for r in con.execute(
         f"select key, {', '.join(cols)} from facts where season = ?", [season]).fetchall()}
@@ -110,7 +166,7 @@ def update(con: duckdb.DuckDBPyConnection, season: str, day: date, season_label:
         if status is None:
             continue
         zh, en = text.sentence(c)
-        bzh, ben = text.basis(c, label)
+        bzh, ben = text.basis(c, season)
         vzh, ven = text.verdict(c, status) if families.config(c["family"]).get("split") else (None, None)
         rows.append(dict(key=c["key"], family=c["family"], season=season, subject_id=c["subject_id"],
                          subject=c["subject"], team=c["team"], k=c["k"], n=c["n"], p0=c["p0"], rate=c["rate"],

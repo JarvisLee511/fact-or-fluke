@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from urllib.parse import urlencode
 
-from .http import fetch
+from .http import FetchError, fetch
 
 STATS_HEADERS = {
     "Referer": "https://www.nba.com/",
@@ -20,7 +20,11 @@ def get_json(endpoint: str, **params) -> dict:
 
 def fetch_json(endpoint: str, params: dict, timeout: float | None = None, retries: int | None = None) -> dict:
     url = f"https://stats.nba.com/stats/{endpoint}?" + urlencode(params)
-    return json.loads(fetch(url, STATS_HEADERS, timeout=timeout, retries=retries))
+    body = fetch(url, STATS_HEADERS, timeout=timeout, retries=retries)
+    try:
+        return json.loads(body)
+    except ValueError:                  # a page about something being wrong is no answer either
+        raise FetchError(url, 200, body) from None
 
 
 def result_sets(payload: dict) -> dict[str, list[dict]]:

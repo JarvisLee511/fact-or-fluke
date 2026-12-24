@@ -205,3 +205,54 @@ def test_a_game_the_sanity_check_held_back_calls_no_odds_at_each_small_change(tm
     _, sent = _repo(tmp_path, monkeypatch, 1.80, 2.10)             # model 71% against the market's 54%: held back
     calls = _feed(monkeypatch, [([("MIA", "Mia Bench", "Out")], "s1")], [(1.80, 2.10)])
     assert watch.run(tmp_path, NOW)["advice"] == [] and calls == [] and sent == []
+
+
+NOON = datetime(2026, 12, 25, 12, 0, tzinfo=ET)
+
+
+def _christmas(tmp_path, monkeypatch):
+    """Two games on one table: MIA@BOS at noon and, the same teams for simplicity, at 20:00."""
+    t = _ready(_table())
+    t["day"], early = "2026-12-25", t["games"][0]
+    late = {**early, "game_id": "g2", "tip_utc": NOON.replace(hour=20).isoformat()}
+    early["tip_utc"] = NOON.isoformat()
+    t["games"].append(late)
+    (tmp_path / "watch").mkdir()
+    (tmp_path / "watch" / "2026-12-25.json").write_text(json.dumps(t), encoding="utf-8")
+    calls, sent = [], []
+    monkeypatch.setattr(watch, "_report", lambda day: (
+        [dict(r, game_date="12/25/2026") for r in _report(("BOS", "Star One", "Out"))], "s1"))
+    monkeypatch.setattr(watch.odds, "snapshot", lambda *a, **k: calls.append(1) or ([], {"remaining": "150"}))
+    monkeypatch.setattr(watch.email, "send", lambda *a: sent.append(a) or "id1")
+    monkeypatch.setenv("ODDS_API_KEY", "k")
+    return calls
+
+
+def test_an_afternoon_game_gets_its_injury_update_and_closing_line(tmp_path, monkeypatch):
+    """Games before 16:00 ET had neither: the watch only began then."""
+    calls = _christmas(tmp_path, monkeypatch)
+    state = tmp_path / "watch" / "2026-12-25.state.json"
+    assert watch.run(tmp_path, NOON - timedelta(hours=3, minutes=5))["skip"].startswith("before 16:00 ET")
+    first = watch.run(tmp_path, NOON - timedelta(hours=3))
+    assert first["updates"] == 1 and first["closing"] == []            # the 20:00 game waits for the evening
+    assert [r["game_id"] for r in _rows(tmp_path, "pregame.jsonl")] == ["g1"]
+    last = watch.run(tmp_path, NOON - timedelta(minutes=30))
+    assert last["closing"] == ["g1"] and last["updates"] == 0
+    assert json.loads(state.read_text(encoding="utf-8"))["games"]["g1"]["closed"]
+    spent = len(calls)
+    assert watch.run(tmp_path, NOON + timedelta(minutes=30))["skip"].startswith("before 16:00 ET")      # nothing soon
+    assert len(calls) == spent
+    evening = watch.run(tmp_path, NOON.replace(hour=16, minute=7))
+    assert evening["updates"] == 1                                     # the same report, new for the 20:00 game
+    assert {r["game_id"] for r in _rows(tmp_path, "pregame.jsonl")} == {"g1", "g2"}
+
+
+def test_the_watch_leaves_the_months_last_credits_to_the_scheduled_snapshots(tmp_path, monkeypatch):
+    calls = _christmas(tmp_path, monkeypatch)
+    folder = tmp_path / "snapshots" / "odds" / "2026-12-25"
+    folder.mkdir(parents=True)
+    now = NOON - timedelta(minutes=20)
+    (folder / "083000_ma.json").write_text(json.dumps({"quota": {"remaining": "48"}}))      # 8 a day for 6 more days
+    assert watch.run(tmp_path, now)["closing"] == ["g1"] and calls == []
+    (folder / "083000_ma.json").write_text(json.dumps({"quota": {"remaining": "49"}}))
+    assert watch.run(tmp_path, now)["closing"] == ["g1"] and len(calls) == 1

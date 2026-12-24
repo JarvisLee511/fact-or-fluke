@@ -96,9 +96,11 @@ def dash_rows(payload: dict, season: str, as_of: str, measure: str) -> list[dict
 
 
 def pass_rows(payload: dict, season: str, as_of: str) -> list[dict]:
+    """One row per passer and per team: two players traded together have passed to each other on both."""
     return [dict(season=season, as_of=as_of, player_id=r["PLAYER_ID"], passer_id=r["PASS_TEAMMATE_PLAYER_ID"],
-                 passer_name=r["PASS_FROM"], passes=_int(r["PASS"]), ast=_int(r["AST"]), fgm=_int(r["FGM"]),
-                 fga=_int(r["FGA"]), fg3m=_int(r["FG3M"]), fg3a=_int(r["FG3A"]))
+                 team_code=r.get("TEAM_ABBREVIATION") or "", passer_name=r["PASS_FROM"], passes=_int(r["PASS"]),
+                 ast=_int(r["AST"]), fgm=_int(r["FGM"]), fga=_int(r["FGA"]), fg3m=_int(r["FG3M"]),
+                 fg3a=_int(r["FG3A"]))
             for r in ns.result_sets(payload).get("PassesReceived", [])]
 
 

@@ -35,9 +35,9 @@ CREATE TABLE IF NOT EXISTS dash (
     season VARCHAR, as_of DATE, measure VARCHAR, player_id BIGINT, team_code VARCHAR, data VARCHAR,
     PRIMARY KEY (season, as_of, measure, player_id));
 CREATE TABLE IF NOT EXISTS passes (
-    season VARCHAR, as_of DATE, player_id BIGINT, passer_id BIGINT, passer_name VARCHAR, passes INTEGER,
-    ast INTEGER, fgm INTEGER, fga INTEGER, fg3m INTEGER, fg3a INTEGER,
-    PRIMARY KEY (season, as_of, player_id, passer_id));
+    season VARCHAR, as_of DATE, player_id BIGINT, passer_id BIGINT, team_code VARCHAR, passer_name VARCHAR,
+    passes INTEGER, ast INTEGER, fgm INTEGER, fga INTEGER, fg3m INTEGER, fg3a INTEGER,
+    PRIMARY KEY (season, as_of, player_id, passer_id, team_code));
 CREATE TABLE IF NOT EXISTS players (
     player_id BIGINT PRIMARY KEY, name VARCHAR, team_code VARCHAR, position VARCHAR, height VARCHAR);
 CREATE TABLE IF NOT EXISTS injuries (
@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS odds_history (
 ALTER TABLE injuries ADD COLUMN IF NOT EXISTS report_at TIMESTAMP;
 ALTER TABLE players ADD COLUMN IF NOT EXISTS team_id BIGINT;
 ALTER TABLE players ADD COLUMN IF NOT EXISTS on_roster BOOLEAN;
+ALTER TABLE shots ADD COLUMN IF NOT EXISTS derived BOOLEAN;
 CREATE TABLE IF NOT EXISTS stint_checks (
     game_id VARCHAR PRIMARY KEY, stints INTEGER, bad_lineups INTEGER, unknown_subs INTEGER,
     max_minutes_error_s DOUBLE, score_ok BOOLEAN, ok BOOLEAN);

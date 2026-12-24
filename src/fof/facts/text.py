@@ -28,7 +28,7 @@ UNIT = {  # what n counts, for the "based on N ..." line
     "pass_3p": ("次接球後的三分出手", "3-point attempts after those passes"),
     "pass_fg": ("次接球後的出手", "shots after those passes"),
     "ast_partner": ("次助攻", "assists"),
-    "cs_share": ("次三分出手", "3-point attempts"),
+    "cs_share": ("次接球投或運球急停的三分", "catch-and-shoot and pull-up threes"),
     "pullup_3p": ("次運球急停三分", "pull-up threes"),
     "tight_fg": ("次被貼身防守的出手", "tightly contested shots"),
     "corner_side": ("次底角三分", "corner threes"),
@@ -175,6 +175,9 @@ def basis(c: dict, season_label: str) -> tuple[str, str]:
     if d.get("peers"):
         zh += f"；同類型：{'、'.join(d['peers'][:2])} 等 30 人"
         en += f"; similar role: {', '.join(d['peers'][:2])} and 28 more"
+    if d.get("since_trade"):
+        zh += f"；只算他在 {d['since_trade']} 的助攻"
+        en += f"; his assists for {d['since_trade']} only"
     if fam in ("clutch_usage", "clutch_fg"):
         zh += f"；{CLUTCH_ZH}"
         en += f"; {CLUTCH_EN}"

@@ -6,8 +6,8 @@
   against the last line before tip (fair probability at the close x price - 1; positive = better than close)
 - the evening's own paper book: the bets the pre-game watch newly advised (ledger/bets_pregame.jsonl), apart
   from the morning's
-- morning version against pre-game version (ledger/pregame.jsonl), each against the market of its moment:
-  the morning line, and the closing line
+- morning version against pre-game version (ledger/pregame.jsonl) against the closing line, on the games that
+  have all three
 - each Massachusetts book's cut on the moneyline this season, smallest first
 Earlier models keep their own record (the strip card's `previous`), never merged into this one.
 """
@@ -108,16 +108,12 @@ def page(con: duckdb.DuckDBPyConnection, day: date, card: dict) -> dict:
         if r.get("model") == model and r["game_id"] in results and made < datetime.fromisoformat(r["tip_utc"]):
             if r["game_id"] not in pregame or made > datetime.fromisoformat(pregame[r["game_id"]]["made_at"]):
                 pregame[r["game_id"]] = r
-    pre_rows, pre_morning, pre_close = [], [], []
+    first = {p["game_id"]: p["p_home"] for p in morning}
+    same = []                                   # (pre-game, morning, closing) home probabilities, home won
     for gid, r in pregame.items():
-        won = results[gid]
-        pre_rows.append((r["p_home"], won))
-        m = next((p for p in morning if p["game_id"] == gid), None)
-        if m:
-            pre_morning.append((m["p_home"], won))
         close = closing(con, r)
-        if close and close["market_p_home"] is not None:
-            pre_close.append((close["market_p_home"], won))
+        if gid in first and close and close["market_p_home"] is not None:
+            same.append(((r["p_home"], first[gid], close["market_p_home"]), results[gid]))
     start = date(int(card["since"][:4]) - (1 if int(card["since"][5:7]) < 8 else 0), 8, 1)
     return {
         "model": model, "label": card["label"], "label_en": card.get("label_en", card["label"]),
@@ -129,8 +125,8 @@ def page(con: duckdb.DuckDBPyConnection, day: date, card: dict) -> dict:
         "ledger": _record(bets, results),
         "clv": _clv(con, bets, lambda b: by_id[b["pred_id"]]),
         "evening": {**_record(evening, results), "clv": _clv(con, evening, lambda b: b)},
-        "versions": {"pregame": _summary(pre_rows), "morning_same_games": _summary(pre_morning),
-                     "closing_market": _summary(pre_close)},
+        "versions": {"recomputed": len(pregame), **{name: _summary([(ps[i], won) for ps, won in same]) for i, name
+                                                    in enumerate(("pregame", "morning_same_games", "closing_market"))}},
         "books": books(con, start),
         "previous": card.get("previous", []),
     }

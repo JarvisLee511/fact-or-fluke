@@ -20,7 +20,7 @@ def run(monkeypatch):
     con = duckdb.connect(":memory:")
 
     def go(day, cands):
-        monkeypatch.setattr(standings.families, "candidates", lambda con, season: [])
+        monkeypatch.setattr(standings.families, "candidates", lambda con, season, day: [])
         monkeypatch.setattr(standings, "evaluate", lambda _: cands)
         return standings.update(con, "2026-27", day)
 
@@ -101,3 +101,63 @@ def test_direction_flip_within_one_view_eliminates_at_once(run):
     go(D1, [fact("a", "cs_share", 5.0, listed=True, k=60)])
     out = go(D1 + timedelta(days=1), [fact("a", "cs_share", -1.0, k=30)])
     assert status()["a"] == ("eliminated", None) and out["eliminated"] == 1
+
+
+def _mornings(monkeypatch, rules, by_day):
+    """How facts are counted from now on: the facts each morning finds, whatever the season's data."""
+    monkeypatch.setattr(standings, "RULES", rules)
+    monkeypatch.setattr(standings.families, "candidates", lambda con, season, day: by_day.get(day, []))
+    monkeypatch.setattr(standings, "evaluate", lambda cands: cands)
+
+
+def test_a_corrected_count_is_replayed_and_not_called_eliminated(monkeypatch):
+    """12/24: catch-and-shoot shares had been capped at 100%. Counted right, some of those facts were never there;
+    a plain update would have shown them as overturned by new games."""
+    con, days = duckdb.connect(":memory:"), [D1 + timedelta(days=i) for i in range(20)]
+    wrong, right, late = (f"cs_share|2026-27|{i}|" for i in (1, 2, 3))
+    demo = "cs_share|2025-26|9|"
+    _mornings(monkeypatch, 1, {d: [fact(wrong, "cs_share", 9.0, listed=True), fact(right, "cs_share", 5.0, listed=True),
+                                   fact(late, "cs_share", 1.0, observing=True)] for d in days})
+    for d in days[:-1]:
+        standings.update(con, "2026-27", d)
+    monkeypatch.setattr(standings.families, "candidates", lambda con, season, day: [
+        dict(fact(demo, "cs_share", 5.0, listed=True), season="2025-26")])
+    standings.update(con, "2025-26", D1)
+    # counted right: `right` has been listed since the third morning, `late` only shows today, `wrong` never
+    _mornings(monkeypatch, 2, {d: ([fact(right, "cs_share", 5.0, listed=True)] if d >= days[2] else [])
+                                  + ([fact(late, "cs_share", 1.0, observing=True)] if d == days[-1] else [])
+                               for d in days})
+    out = standings.update(con, "2026-27", days[-1])
+    assert (out["listed"], out["eliminated"], out["new_listed"]) == (1, 0, 0)
+    rows = con.execute("select key, status, first_seen, listed_on from facts where season = '2026-27' order by 1").fetchall()
+    assert rows == [(right, "listed", D1, days[2]), (late, "observing", D1, None)]      # the first-seen day is kept
+    assert con.execute("select count(*) from fact_history where key = ?", [wrong]).fetchall() == [(0,)]
+    assert con.execute("select count(*), min(day) from fact_history where key = ?", [right]).fetchall() == [(18, days[2])]
+    assert con.execute("select version, corrected_on is not null from fact_rules where season = '2026-27'"
+                       ).fetchall() == [(2, True)]
+    assert con.execute("select status from facts where key = ?", [demo]).fetchall() == [("listed",)]   # another season
+    assert standings.outdated(con, "2025-26") and not standings.outdated(con, "2026-27")
+
+
+def test_a_new_season_is_not_called_corrected(monkeypatch):
+    con = duckdb.connect(":memory:")
+    _mornings(monkeypatch, 2, {D1: [fact("cs_share|2026-27|1|", "cs_share", 5.0, listed=True)]})
+    standings.update(con, "2026-27", D1)
+    assert con.execute("from fact_rules").fetchall() == [("2026-27", 2, None)]
+
+
+def test_a_replay_that_fails_changes_nothing_and_the_morning_goes_on(monkeypatch):
+    con, key = duckdb.connect(":memory:"), "cs_share|2026-27|1|"
+    _mornings(monkeypatch, 1, {D1: [fact(key, "cs_share", 5.0, listed=True)]})
+    standings.update(con, "2026-27", D1)
+
+    def broken(con, season, day):
+        if day == D1:
+            raise RuntimeError("that morning cannot be read")
+        return [fact(key, "cs_share", 6.0, listed=True)]
+
+    monkeypatch.setattr(standings, "RULES", 2)
+    monkeypatch.setattr(standings.families, "candidates", broken)
+    out = standings.update(con, "2026-27", D1 + timedelta(days=1))
+    assert out["listed"] == 1 and out["new_listed"] == 0
+    assert standings.outdated(con, "2026-27")                          # tomorrow tries again

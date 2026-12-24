@@ -199,6 +199,54 @@ def test_the_schedule_takes_status_score_and_tip_from_espn(monkeypatch):
     assert rows["0022600230"]["status"] == 3 and rows["0022600230"]["home_score"] == 112
 
 
+def test_an_old_date_missed_that_day_is_looked_up_too_and_costs_nothing_when_it_fails(monkeypatch):
+    """12/24: the games of 11/7 had been final in a stats.nba.com schedule, so nothing had given them an ESPN id."""
+    base = {"leagueSchedule": {"gameDates": [{"games": [
+        _nba_game("0022600189", "2026-11-07", ("GSW", 1610612744), ("NYK", 1610612752), "2026-11-08T00:30:00Z"),
+        _nba_game("0022600355", "2026-12-14", ("SAS", 1610612759), ("UTA", 1610612762), "2026-12-15T01:00:00Z")]}]}}
+    asked = []
+
+    def board(d):
+        asked.append(d)
+        if d == date(2026, 12, 14):
+            raise espn.FetchError("https://site.api.espn.com/scoreboard", None)
+        return {"events": [_event("7", "2026-11-08T00:30Z", "GS", "NY", "STATUS_FINAL", "112", "108")]
+                if d == date(2026, 11, 7) else []}
+
+    monkeypatch.setattr(espn, "scoreboard", board)
+    out = espn.schedule(base, date(2026, 12, 23), date(2026, 12, 24),
+                        {date(2026, 11, 7), date(2026, 12, 14), date(2026, 12, 22)})
+    games = out["leagueSchedule"]["gameDates"][0]["games"]
+    assert games[0]["espnId"] == "7" and "espnId" not in games[1]
+    assert asked == [date(2026, 11, 7), date(2026, 12, 14), *(date(2026, 12, d) for d in (21, 22, 23, 24))]
+
+
+def test_a_game_is_written_once_whichever_half_was_missing(tmp_path, monkeypatch):
+    ids = _ids(tmp_path, monkeypatch)
+    raw.save(SUMMARY, "espn", "summary", "401")
+    raw.save({"from": "stats.nba.com"}, "games", "2026-27", "box", GAME["gameId"])
+    espn.game({**GAME, "espnId": "401"}, "2026-27", ids)
+    assert raw.load("games", "2026-27", "box", GAME["gameId"]) == {"from": "stats.nba.com"}
+    assert raw.load("games", "2026-27", "pbp", GAME["gameId"])["source"] == "espn"
+
+
+def test_a_stand_in_id_lasts_only_until_the_index_has_the_player(tmp_path, monkeypatch):
+    """Tyreke Key, Rafael Castro, Jonas Aidoo and Zack Austin played or were signed before the league's index knew
+    them; their stand-in ids had been saved, so the real ones were never looked up again."""
+    monkeypatch.setattr(raw, "RAW", tmp_path / "raw")
+    late, never = espn.ESPN_ID_BASE + 11, espn.ESPN_ID_BASE + 12
+    raw.save({"11": late, "12": never, "13": 1629029}, "espn", "ids")
+    index = [dict(PERSON_ID=pid, PLAYER_FIRST_NAME=first, PLAYER_LAST_NAME=last, TEAM_ID=ATL, ROSTER_STATUS=1)
+             for pid, first, last in ((late, "Jonas", "Aidoo"), (1643265, "Jonas", "Aidoo"), (7, "Braden", "Key"))]
+    ids = espn.Ids(index)
+    assert ids.map == {13: 1629029}
+    assert ids.resolve(11, "Jonas Aidoo", ATL) == 1643265              # found by name, and not under the stand-in
+    ids.save()
+    assert raw.load("espn", "ids") == {"11": 1643265, "13": 1629029}
+    stand_ins = [(late, "Jonas Aidoo", ATL), (never, "Tyreke Key", ATL)]
+    assert espn.real_ids(stand_ins, index) == {late: 1643265}          # Braden Key is not Tyreke Key
+
+
 def test_rosters_move_traded_players_drop_released_ones_and_add_newcomers(tmp_path, monkeypatch):
     monkeypatch.setattr(raw, "RAW", tmp_path / "raw")
     headers = ["PERSON_ID", "PLAYER_LAST_NAME", "PLAYER_FIRST_NAME", "TEAM_ID", "TEAM_ABBREVIATION", "POSITION",
@@ -207,6 +255,7 @@ def test_rosters_move_traded_players_drop_released_ones_and_add_newcomers(tmp_pa
         [1630168, "Okongwu", "Onyeka", ATL, "ATL", "C", "6-8", 1],
         [1629029, "Dončić", "Luka", LAL, "LAL", "G", "6-6", 1],             # traded to ATL since
         [1629652, "Dort", "Luguentz", ATL, "ATL", "G", "6-4", 1],          # released since
+        [espn.ESPN_ID_BASE + 5, "Aidoo", "Jonas", ATL, "ATL", "C", "6-11", 1],    # a stand-in on no roster today
     ]}]}, "players", "2026-27", "2026-11-10")
     pages = {
         "teams": {"sports": [{"leagues": [{"teams": [{"team": {"id": "1", "abbreviation": "ATL"}},
@@ -223,7 +272,7 @@ def test_rosters_move_traded_players_drop_released_ones_and_add_newcomers(tmp_pa
     rs = out["resultSets"][0]
     rows = {r["PERSON_ID"]: r for r in (dict(zip(rs["headers"], row)) for row in rs["rowSet"])}
     assert (rows[1629029]["TEAM_ID"], rows[1629029]["ROSTER_STATUS"]) == (ATL, 1)
-    assert rows[1629652]["ROSTER_STATUS"] == 0
+    assert rows[1629652]["ROSTER_STATUS"] == 0 and espn.ESPN_ID_BASE + 5 not in rows
     new = rows[espn.ESPN_ID_BASE + 4684443]
     assert (new["PLAYER_FIRST_NAME"], new["PLAYER_LAST_NAME"], new["HEIGHT"], new["TEAM_ID"], new["ROSTER_STATUS"]) == (
         "Rafael", "Castro", "6-10", ATL, 1)

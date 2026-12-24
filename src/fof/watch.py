@@ -1,5 +1,6 @@
 """Pre-game watch (D4, as revised 2026-11-02: an email only when the advice changes), run in the cloud by the
-private repo's workflow every 15 minutes from 16:00 ET until the day's last tip.
+private repo's workflow every 15 minutes from 16:00 ET until the day's last tip, and before 16:00 in the three
+hours before an afternoon game.
 
 The daily run leaves a table in the private repo (watch/<day>.json): for each game, every player who might
 play with his minutes when he plays, run of missed games and rating, the statuses the morning used, and the
@@ -17,6 +18,7 @@ watch/<day>.state.json, so a run that dies is redone by the next one.
 """
 from __future__ import annotations
 
+import calendar
 import json
 import math
 import os
@@ -31,10 +33,18 @@ from .model import minutes
 from .notify import email
 
 START = time(16, 0)                      # ET
+AHEAD = timedelta(hours=3)               # before START only the games tipping this soon are looked at
 CLOSE_AHEAD = timedelta(minutes=30)      # closing odds for the games tipping this soon
+KEEP = 8        # odds credits a day the scheduled snapshots need: the morning's 2, record_odds.py's three times 2
 NEWS_SHOWN = 2                           # status changes named per game in an email
 STATUS_ZH = {"Out": "缺陣", "Doubtful": "大概不打", "Questionable": "不確定", "Probable": "應該會打",
              "Available": "可以打", None: "不在傷兵名單"}
+
+
+def due(tips: list[datetime], now: datetime) -> bool:
+    """Whether to look now: from START until the last tip, and earlier when a game tips within AHEAD."""
+    left = [t for t in tips if t > now]
+    return bool(left) and (now.astimezone(ET).time() >= START or min(left) - now <= AHEAD)
 
 
 def load_table(path: Path) -> dict:
@@ -230,6 +240,13 @@ def _snapshot(key: str, repo: Path, tag: str) -> dict | None:
     return snap
 
 
+def _spare(repo: Path, now: datetime) -> bool:
+    """Whether the month's odds credits, as of the last snapshot, are more than its scheduled ones still need."""
+    taken = sorted((repo / "snapshots" / "odds").glob(f"{now:%Y-%m}-*/*.json"))
+    left = json.loads(taken[-1].read_text(encoding="utf-8")).get("quota", {}).get("remaining") if taken else None
+    return left is None or int(left) > KEEP * (calendar.monthrange(now.year, now.month)[1] - now.day)
+
+
 def _report(day: date) -> tuple[list[dict], str]:
     """The latest official report, parsed. Raises FetchError when it cannot be had or read this time."""
     stamp = injury.latest_stamps(season_of(day))[-1]
@@ -243,17 +260,17 @@ def _report(day: date) -> tuple[list[dict], str]:
 def run(repo: Path, now: datetime | None = None, dry: bool = False) -> dict:
     """One look. `dry`: no odds calls, email or writes, just what would happen."""
     now = (now or now_et()).astimezone(ET)
-    day = now.date()
-    if now.time() < START:
-        return {"skip": "before 16:00 ET"}
+    day, early = now.date(), now.time() < START
     tpath, spath = repo / "watch" / f"{day}.json", repo / "watch" / f"{day}.state.json"
     if not tpath.exists():
-        return _no_table(day, spath, dry)
+        return {"skip": "before 16:00 ET"} if early else _no_table(day, spath, dry)
     table = load_table(tpath)
-    if all(datetime.fromisoformat(g["tip_utc"]) <= now for g in table["games"]):
-        return {"skip": "every game has started"}
+    if not due([datetime.fromisoformat(g["tip_utc"]) for g in table["games"]], now):
+        return {"skip": "before 16:00 ET, no game soon" if early else "every game has started"}
     state = load_state(spath, table, morning_rows(repo, table))
-    key = None if dry else os.environ.get("ODDS_API_KEY")
+    if early:           # the evening's games wait for 16:00
+        table["games"] = [g for g in table["games"] if datetime.fromisoformat(g["tip_utc"]) <= now + AHEAD]
+    key = None if dry or not _spare(repo, now) else os.environ.get("ODDS_API_KEY")
     snap, closing = None, due_closing(table, state, now)
     if closing and key:
         snap = _snapshot(key, repo, "close")
@@ -296,7 +313,7 @@ def run(repo: Path, now: datetime | None = None, dry: bool = False) -> dict:
                       [_bet_row(table, a, stamp, now) for a in actions if a["kind"] == "add" and a["side"] != a["morning"]])
     if not dry:
         ledger.append(repo / "ledger" / "pregame.jsonl", rows)
-        if not waiting:
+        if not waiting and not early:           # an early look leaves the evening's games to read this report
             state["stamp"] = stamp
         _write(spath, state)
     return {"report": stamp, "closing": closing, "updates": len(rows), "priced": bool(need) and snap is not None,

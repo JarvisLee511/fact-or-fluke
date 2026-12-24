@@ -38,8 +38,8 @@ def test_the_page_scores_the_model_its_bets_and_both_versions(tmp_path, monkeypa
     assert (led["n"], led["wins"]) == (1, 1) and abs(led["profit"] - 0.8) < 1e-9 and abs(led["profit_after_tax"] - 0.56) < 1e-9
     close_home = (1 / 1.70) / (1 / 1.70 + 1 / 2.25)          # the line 20 minutes before tip, not the morning's
     assert abs(page["clv"]["mean"] - (close_home * 1.80 - 1)) < 1e-9 and page["clv"]["beat"] == 1
-    pre = page["versions"]["pregame"]
-    assert pre["n"] == 1 and abs(pre["log_loss"] - 0.3566749) < 1e-6      # the 0.70 before tip; the late one ignored
+    ver = page["versions"]
+    assert ver["pregame"]["n"] == 1 and abs(ver["pregame"]["log_loss"] - 0.3566749) < 1e-6   # the 0.70; the late one ignored
     assert [b["book"] for b in page["books"]] == ["FanDuel"]
     eve = page["evening"]                                          # the evening's own book: MIA, lost
     assert (eve["n"], eve["wins"], eve["profit"], eve["profit_after_tax"]) == (1, 0, -1.0, -1.0)
@@ -50,3 +50,22 @@ def test_every_model_label_has_an_english_one():
     """The site is bilingual: a model added without an English name would show Chinese to English readers."""
     from fof import run
     assert set(run.MODEL_LABELS) == set(run.MODEL_LABELS_EN)
+
+
+def test_morning_pregame_and_closing_are_compared_on_the_same_games(tmp_path, monkeypatch):
+    """12/24: each row had its own games (266, 266 and 259), so the three log losses did not compare."""
+    for name in ("PREDICTIONS", "BETS", "PREGAME", "BETS_PREGAME"):
+        monkeypatch.setattr(ledger, name, tmp_path / f"{name.lower()}.jsonl")
+    con = db.connect(tmp_path / "fof.duckdb")
+    base = dict(game_date="2026-11-02", tip_utc=TIP.isoformat(), home="BOS", away="MIA", model=player.MODEL)
+    for gid, morning, pregame in (("g1", 0.6, 0.7), ("g2", None, 0.9), ("g3", 0.2, 0.1)):    # g2: no morning number
+        db.upsert(con, "games", [dict(game_id=gid, game_date=date(2026, 11, 2), status=3, home_score=110, away_score=99)])
+        if morning:
+            ledger.append(ledger.PREDICTIONS, [dict(base, id=f"{gid}:v2", game_id=gid, p_home=morning, market_p_home=0.5)])
+        ledger.append(ledger.PREGAME, [dict(base, id=f"{gid}:pre", game_id=gid, p_home=pregame,
+                                            made_at=(TIP - timedelta(hours=1)).isoformat())])
+    lines = {"g1": 0.65, "g2": 0.8, "g3": None}                        # g3: nothing taken near the tip
+    monkeypatch.setattr(scores, "closing", lambda con, r: lines[r["game_id"]] and {"market_p_home": lines[r["game_id"]]})
+    ver = scores.page(con, date(2026, 11, 3), {"model": player.MODEL, "label": "x", "since": "2026-11-02"})["versions"]
+    assert ver["recomputed"] == 3 and [ver[k]["n"] for k in ("pregame", "morning_same_games", "closing_market")] == [1, 1, 1]
+    assert [round(ver[k]["brier"], 4) for k in ("pregame", "morning_same_games", "closing_market")] == [0.09, 0.16, 0.1225]

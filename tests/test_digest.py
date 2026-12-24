@@ -44,3 +44,10 @@ def test_a_day_without_a_pick_says_so_in_one_line():
     assert subject.endswith("今天抓不到賠率") and "沒辦法判斷哪幾場值得投" in text
     _, text, _ = digest.compose(DAY, [CHI, unpriced], None)
     assert "今天 1 注" in text and "另有 1 場還沒有賠率" in text
+
+
+def test_what_went_wrong_gets_a_line_of_its_own_before_the_link():
+    _, text, html_doc = digest.compose(DAY, [LAL], SITE, ["昨晚的賽前更新沒有跑。"])
+    lines = text.splitlines()
+    assert lines.index("注意：昨晚的賽前更新沒有跑。") < lines.index(f"→ 詳細：{SITE}") and "昨晚的賽前更新沒有跑" in html_doc
+    assert "注意" not in digest.compose(DAY, [LAL], SITE)[1]

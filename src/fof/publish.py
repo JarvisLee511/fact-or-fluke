@@ -13,6 +13,7 @@ from .ingest.injury import TEAM_TRICODE
 from .model.player import MODEL
 
 SITE_DATA = ROOT / "site" / "data"
+DEMO, DEMO_DAY = "2025-26", date(2026, 7, 1)        # a whole season's standings, as of its end
 FOLLOWED = ["POR", "WAS", "PHI", "BOS", "MIA", "MEM", "OKC", "SAS", "MIN", "GSW", "DAL"]
 TEAM_NAME = {code: name for name, code in TEAM_TRICODE.items() if name != "Los Angeles Clippers"}
 FACT_COLS = ["key", "family", "kind", "season", "subject", "team", "k", "n", "p0", "rate", "status", "rank",
@@ -42,11 +43,11 @@ def _facts(con, season: str, status: str, order: str, limit: int | None = None, 
 
 
 def standings(con, seasons: list[tuple[str, str]]) -> dict:
-    out = []
+    out, corrected = [], dict(con.execute("select season, corrected_on from fact_rules").fetchall())
     for season, label in seasons:
         counts = dict(con.execute("select status, count(*) from facts where season = ? group by status",
                                   [season]).fetchall())
-        out.append({"season": season, "label": label,
+        out.append({"season": season, "label": label, "corrected_on": corrected.get(season),
                     "counts": {s: counts.get(s, 0) for s in ("listed", "observing", "fluke", "eliminated")},
                     "listed": _facts(con, season, "listed", "rank"),
                     "observing": _facts(con, season, "observing", "rank", 60, 10),
@@ -75,26 +76,32 @@ def results(con, day: date) -> list[dict]:
 
 
 def last_night(con, day: date, season: str) -> dict:
-    """Last night's games, and the fun facts this morning's update put on the standings or overturned."""
+    """Last night's games, and the fun facts this morning's update put on the standings or overturned. `since`:
+    the update before it, when mornings were missed in between (the changes are those of all their games)."""
+    before = con.execute("select max(day) from fact_history where split_part(key, '|', 2) = ? and day < ?",
+                         [season, day]).fetchall()[0][0]
     moved = {}
     for status, on, order in (("listed", "listed_on", "rank"), ("eliminated", "eliminated_on", "key")):
         moved[status] = [dict(zip(FACT_COLS, r)) for r in con.execute(
             f"select {', '.join(FACT_COLS)} from facts where season = ? and status = ? and {on} = ? order by {order}",
             [season, status, day]).fetchall()]
-    return {"day": (day - timedelta(days=1)).isoformat(), **moved, "games": results(con, day - timedelta(days=1))}
+    return {"day": (day - timedelta(days=1)).isoformat(),
+            "since": before.isoformat() if before and before < day - timedelta(days=1) else None,
+            **moved, "games": results(con, day - timedelta(days=1))}
 
 
-def publish(con, day: date, season: str, card: dict, night: dict, partial: bool, source: str = "nba") -> None:
+def publish(con, day: date, season: str, card: dict, night: dict, partial: bool, source: str = "nba",
+            at: str | None = None) -> None:
     """source: where last night's games came from ("espn" when stats.nba.com did not answer; the page says so,
-    and that the tracking-based fun facts stand as of the last stats.nba.com snapshot)."""
+    and that the tracking-based fun facts stand as of the last stats.nba.com snapshot). `at`: when the data was
+    taken, if not now: the page tells its readers when that is too long ago."""
     _write("today.json", {"day": day.isoformat(), "games": ledger.for_day(day, card["model"]), "scorecard": card})
     _write("lastnight.json", night)
     _write("scorecard.json", scores.page(con, day, card))
-    demo = "2025-26"
-    _write("standings.json", standings(con, [(season, season), (demo, f"{demo} demo")] if season != demo
+    _write("standings.json", standings(con, [(season, season), (DEMO, f"{DEMO} demo")] if season != DEMO
                                        else [(season, season)]))
-    tracking = con.execute("select max(as_of) from dash where season = ?", [season]).fetchone()[0]
-    _write("meta.json", {"generated_at": now_et().isoformat(), "day": day.isoformat(), "season": season,
+    tracking = con.execute("select max(as_of) from dash where season = ?", [season]).fetchall()[0][0]
+    _write("meta.json", {"generated_at": at or now_et().isoformat(), "day": day.isoformat(), "season": season,
                          "partial": partial, "source": source, "tracking_as_of": str(tracking) if tracking else None,
                          "followed": FOLLOWED, "teams": TEAM_NAME,
                          "model": card["model"], "model_zh": card["label"],
